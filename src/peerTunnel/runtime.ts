@@ -175,7 +175,7 @@ export class PeerTunnelRuntime {
   }) {
     this.file = path.join(options.dataDir, "tunnel.json");
     this.identity = loadTunnelIdentity(path.join(options.dataDir, "tunnel-identity.json"), options.deviceId, options.generation, { persist: !options.readOnly });
-    this.connections = new PeerConnections((peer, transport, signal) => this.connect(peer, transport, signal));
+    this.connections = new PeerConnections((peer, transport, signal, firstOpen) => this.connect(peer, transport, signal, firstOpen));
     this.connections.select(this.config().selectedDeviceId);
     this.connections.on("status", value => options.onStatus(value));
   }
@@ -908,7 +908,7 @@ export class PeerTunnelRuntime {
       }).catch(fail);
     });
   }
-  private async connect(peer: TunnelCandidate, transport: "lan" | "p2p" | "relay", signal: AbortSignal): Promise<TunnelSession> {
+  private async connect(peer: TunnelCandidate, transport: "lan" | "p2p" | "relay", signal: AbortSignal, firstOpen = false): Promise<TunnelSession> {
     await this.ensureApplicationConnection(peer.id);
     const grant = this.grant(peer.id);
     const scope = this.bootstrapScope();
@@ -932,7 +932,7 @@ export class PeerTunnelRuntime {
     }
     const signalRemote = (input: unknown) => this.options.signal({ targetDeviceId: peer.id, capability: "transport", operation: "tunnel", input }, signal);
     if (transport === "p2p") {
-      const channel = await this.rtc.connect(async offer => await signalRemote({ ...offer, source: this.identity.deviceId, kind: "p2p" }) as { sdp: string }, signal);
+      const channel = await this.rtc.connect(async offer => await signalRemote({ ...offer, source: this.identity.deviceId, kind: "p2p" }) as { sdp: string }, signal, firstOpen);
       return establish(channel);
     }
     const room = randomUUID(); const endpoint = this.relayUrl(room);

@@ -7,6 +7,9 @@ function sdp(value: unknown): string {
     || /^m=(audio|video) /m.test(value) || / typ relay(?: |\r|\n|$)/.test(value)) throw new Error("Invalid tunnel SDP.");
   return value;
 }
+/** Only a shortened first channel-open wait can request a full direct retry. */
+export class FirstRtcOpenTimeout extends Error {}
+
 export class TunnelRtc {
   private readonly peers = new Map<RTCPeerConnection, () => Promise<void>>();
   private readonly closing = new Set<Promise<void>>();
@@ -58,8 +61,10 @@ export class TunnelRtc {
       return { sdp: peer.localDescription!.sdp }; }
     catch (error) { clearTimeout(timer); this.timers.delete(timer); await close(); throw error; }
   }
-  async connect(signalOffer: (offer: { sdp: string }) => Promise<{ sdp: string }>, signal: AbortSignal): Promise<TunnelChannel> {
+  async connect(signalOffer: (offer: { sdp: string }) => Promise<{ sdp: string }>, signal: AbortSignal, firstOpen = false): Promise<TunnelChannel> {
     signal = AbortSignal.any([signal, this.controller.signal]);
+    const openMs = getTimeoutMs("peer.rtcOpen", 10_000);
+    const waitMs = firstOpen ? Math.min(openMs, getTimeoutMs("peer.rtcFirstOpen", 3_500)) : openMs;
     const { peer, close } = this.create();
     const abort = () => { void close(); }; signal.addEventListener("abort", abort, { once: true });
     let rejectAbort!: (error: Error) => void;
@@ -82,7 +87,10 @@ export class TunnelRtc {
         };
         const cancelled = () => finish(new Error("Tunnel attempt cancelled."));
         startOpenDeadline = () => {
-          if (!settled) timer = setTimeout(() => finish(new Error("Tunnel channel open timed out.")), getTimeoutMs("peer.rtcOpen", 10000));
+          if (settled) return;
+          timer = setTimeout(() => finish(waitMs < openMs
+            ? new FirstRtcOpenTimeout("Initial tunnel channel open timed out.")
+            : new Error("Tunnel channel open timed out.")), waitMs);
         };
         const subscription = channel.stateChange.subscribe(state => {
           if (state === "open") finish();

@@ -6,6 +6,10 @@ English | <a href="./版本更新日志.md">简体中文</a>
 
 # Version update
 
+## 0.15.208 - 2026-12-12
+
+- Cross-computer connections prefer LAN and P2P. The first P2P attempt now waits up to 3.5 seconds for the channel after the answer arrives. If this shorter wait expires and the relay also fails, one full-window direct attempt runs before dispatch. Timeout settings expose the initial wait separately. Background direct retries keep the regular deadline.
+
 ## 0.15.207 - 2026-12-12
 
 - Data upgrades now inspect only the plugins this installation actually ships. Optional components omitted by the installer are no longer reported as failed plugin-storage upgrade checks, so the upgrade entrance no longer fails as a whole because of uninstalled Agent adapters.

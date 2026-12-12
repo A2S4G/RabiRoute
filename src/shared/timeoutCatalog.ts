@@ -2999,6 +2999,13 @@ export const timeoutCatalog: readonly TimeoutCatalogEntry[] = [
     "effect": "next-operation-or-owner-initialization"
   },
   {
+    "key": "peer.rtcFirstOpen",
+    "defaultMs": 3500,
+    "label": "首次连接收到应答后等待 RTC 通道",
+    "scope": "src/peerTunnel/rtc.ts",
+    "effect": "next-connection"
+  },
+  {
     "key": "peer.rtcOpen",
     "defaultMs": 10000,
     "label": "收到对端应答后等待 RTC 通道",

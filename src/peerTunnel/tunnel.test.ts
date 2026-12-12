@@ -8,12 +8,12 @@ import http from "node:http";
 import { sign, createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { once } from "node:events";
-import { createTunnelHandshake, loadTunnelIdentity } from "./security.js";
+import { createTunnelHandshake, loadTunnelIdentity, TunnelDenied } from "./security.js";
 import { establishTunnel, type TunnelSession } from "./session.js";
 import type { TunnelChannel } from "./channel.js";
 import { serveTunnel, serviceEndpoint, tunnelFetch } from "./http.js";
 import { PeerConnections, type TunnelCandidate } from "./connections.js";
-import { TunnelRtc } from "./rtc.js";
+import { FirstRtcOpenTimeout, TunnelRtc } from "./rtc.js";
 import { APPLICATION_ACCESS_CAPABILITY, PeerTunnelRuntime, REVERSE_LAN_CAPABILITY } from "./runtime.js";
 import { createCorePublicOperations, type CorePublicOperationsContext } from "../manager/corePublicOperations.js";
 import { validateInternalManagerHop } from "../shared/internalManagerHop.js";
@@ -222,6 +222,66 @@ test("automatic selection uses LAN then P2P then relay and clears RTT after disc
   await manager.get(peer); assert.equal(calls.length,3);
   session.close(); assert.equal(manager.snapshot(peer).transport,null); assert.equal(manager.snapshot(peer).latencyMs,null);
 });
+test("first open timeout permits a full P2P retry only when the backup cannot connect", async t => {
+  const [direct] = await sessions(t);
+  const calls: string[] = [];
+  const manager = new PeerConnections(async (_peer, transport, _signal, firstOpen) => {
+    calls.push(firstOpen ? "first" : transport);
+    if (firstOpen) throw new FirstRtcOpenTimeout();
+    if (transport === "relay") throw new Error("offline");
+    return direct;
+  });
+  t.after(() => manager.stop());
+  const peer: TunnelCandidate = { id: "b", name: "B", online: true, supported: true, trusted: true, peerUrls: [] };
+  const results = await Promise.all([manager.get(peer), manager.get(peer)]);
+  assert.ok(results.every(result => result === direct));
+  assert.equal(manager.snapshot(peer).transport, "p2p");
+  assert.deepEqual(calls, ["first", "relay", "p2p"]);
+});
+
+test("a slow initial channel uses backup and retries direct with the full open window", async t => {
+  const [relay] = await sessions(t), [direct] = await sessions(t);
+  const calls: string[] = [];
+  const manager = new PeerConnections(async (_peer, transport, _signal, firstOpen) => {
+    calls.push(firstOpen ? "first" : transport);
+    if (firstOpen) throw new FirstRtcOpenTimeout();
+    return transport === "relay" ? relay : direct;
+  });
+  t.after(() => manager.stop());
+  const peer: TunnelCandidate = { id: "b", name: "B", online: true, supported: true, trusted: true, peerUrls: [] };
+  assert.equal(await manager.get(peer), relay);
+  assert.equal(manager.snapshot(peer).transport, "relay");
+  await manager.reconsider(peer);
+  assert.equal(manager.establishedDirect(peer).session, direct);
+  assert.deepEqual(calls, ["first", "relay", "p2p"]);
+});
+
+test("a denied backup is terminal even after a shortened first P2P wait", async t => {
+  const calls: string[] = [];
+  const manager = new PeerConnections(async (_peer, transport, _signal, firstOpen) => {
+    calls.push(transport);
+    if (firstOpen) throw new FirstRtcOpenTimeout();
+    throw new TunnelDenied("denied");
+  });
+  t.after(() => manager.stop());
+  const peer: TunnelCandidate = { id: "b", name: "B", online: true, supported: true, trusted: true, peerUrls: [] };
+  await assert.rejects(manager.get(peer), TunnelDenied);
+  assert.deepEqual(calls, ["p2p", "relay"]);
+});
+
+for (const shortened of [true, false]) test("P2P and relay failures stay bounded, shortened wait = " + shortened, async t => {
+  const calls: string[] = [];
+  const manager = new PeerConnections(async (_peer, transport, _signal, firstOpen) => {
+    calls.push(transport);
+    if (firstOpen && shortened) throw new FirstRtcOpenTimeout();
+    throw new Error("unavailable");
+  });
+  t.after(() => manager.stop());
+  const peer: TunnelCandidate = { id: "b", name: "B", online: true, supported: true, trusted: true, peerUrls: [] };
+  await assert.rejects(manager.get(peer), { message: "peer_connection_failed" });
+  assert.deepEqual(calls, shortened ? ["p2p", "relay", "p2p"] : ["p2p", "relay"]);
+});
+
 test("real WebRTC persistent tunnel carries multiple requests and RTT", {timeout: 15_000},async t=>{
   const {a,b,ga,gb}=identities(t); const callerRtc=new TunnelRtc([]),receiverRtc=new TunnelRtc([]);
   t.after(()=>{callerRtc.stop();receiverRtc.stop();});

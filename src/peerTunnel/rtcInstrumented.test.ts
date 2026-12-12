@@ -25,7 +25,7 @@ test("instrumented RTC gives slow signaling a separate channel-open deadline", (
   const compiled = compileAutomaticCode(javascript, "peerTunnel/rtc.js", runtimeUrl);
   assert.ok(compiled?.definition?.implementations["TunnelRtc.connect"]);
   fs.writeFileSync(path.join(directory, "rtc.mjs"), compiled.output);
-  fs.writeFileSync(path.join(directory, "timeout.mjs"), "export const getTimeoutMs = () => 40;");
+  fs.writeFileSync(path.join(directory, "timeout.mjs"), "export let initial = 15; export const equalize = () => { initial = 60; }; export const getTimeoutMs = key => key === 'peer.rtcFirstOpen' ? initial : 60;");
   fs.writeFileSync(path.join(directory, "channel-fake.mjs"), "export const rtcChannel = () => ({});");
   fs.writeFileSync(path.join(directory, "rtc-fake.mjs"), `
     const event = () => {
@@ -53,16 +53,25 @@ test("instrumented RTC gives slow signaling a separate channel-open deadline", (
     }
   `);
   fs.writeFileSync(path.join(directory, "run.mjs"), `
-    import { TunnelRtc } from "./rtc.mjs";
+    import { FirstRtcOpenTimeout, TunnelRtc } from "./rtc.mjs";
     const rtc = new TunnelRtc([]);
     const assert = (await import("node:assert/strict")).default;
     const answer = "v=0\\r\\nm=application 1\\r\\n";
     const slowAnswer = () => new Promise(resolve => setTimeout(() => {
       resolve({ sdp: answer + "a=fixture-open\\r\\n" });
     }, 250));
-    await rtc.connect(slowAnswer, AbortSignal.timeout(2000));
+    await rtc.connect(slowAnswer, AbortSignal.timeout(2000), true);
+    await assert.rejects(
+      rtc.connect(async () => ({ sdp: answer }), AbortSignal.timeout(2000), true),
+      FirstRtcOpenTimeout
+    );
     await assert.rejects(
       rtc.connect(async () => ({ sdp: answer }), AbortSignal.timeout(2000)),
+      { message: "Tunnel channel open timed out." }
+    );
+    (await import("./timeout.mjs")).equalize();
+    await assert.rejects(
+      rtc.connect(async () => ({ sdp: answer }), AbortSignal.timeout(2000), true),
       { message: "Tunnel channel open timed out." }
     );
     let producerFinished = false;

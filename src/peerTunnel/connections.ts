@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import type { PeerConnectionStatus, TunnelTransport } from "../shared/peerTunnelContract.js";
 import { PEER_TRANSPORT_PRIORITY } from "../shared/peerTunnelContract.js";
 import { TunnelDenied } from "./security.js";
+import { FirstRtcOpenTimeout } from "./rtc.js";
 import type { TunnelSession } from "./session.js";
 export type TunnelCandidate = { id: string; name: string; online: boolean; supported: boolean; trusted: boolean; peerUrls: string[]; reverseLan?: boolean };
 const directRetryIntervalMs = 30_000;
@@ -40,7 +41,7 @@ export class PeerConnections extends EventEmitter {
   private readonly ownedSessions = new Set<TunnelSession>();
   private readonly upgrades = new Set<Promise<void>>();
   private retirement?: Promise<void>;
-  constructor(private readonly connect: (target: TunnelCandidate, transport: TunnelTransport, signal: AbortSignal) => Promise<TunnelSession>) {
+  constructor(private readonly connect: (target: TunnelCandidate, transport: TunnelTransport, signal: AbortSignal, firstOpen?: boolean) => Promise<TunnelSession>) {
     super();
 
   }
@@ -193,7 +194,7 @@ export class PeerConnections extends EventEmitter {
   private assertTrusted(entry: ConnectionEntry) {
     if (!entry.status.trusted || !entry.status.supported) throw new TunnelDenied("peer_upgrade_or_trust_required");
   }
-  private async connectVerified(entry: ConnectionEntry, target: TunnelCandidate, transport: TunnelTransport) {
+  private async connectVerified(entry: ConnectionEntry, target: TunnelCandidate, transport: TunnelTransport, firstOpen = false) {
     this.controller.signal.throwIfAborted();
     this.assertTrusted(entry);
     const timeout = connectionBudgetMs(target, transport);
@@ -202,7 +203,7 @@ export class PeerConnections extends EventEmitter {
     const signal = AbortSignal.any([attempt.signal, this.controller.signal]);
     let session: TunnelSession | undefined;
     try {
-      session = await this.connect(target, transport, signal);
+      session = await this.connect(target, transport, signal, firstOpen);
       signal.throwIfAborted();
       this.assertTrusted(entry);
       const latency = await session.ping();
@@ -214,8 +215,16 @@ export class PeerConnections extends EventEmitter {
       throw error;
     } finally { clearTimeout(timer); }
   }
-  private async resolveConnectionAttempt(entry: ConnectionEntry, target: TunnelCandidate, transport: TunnelTransport) {
-    const connected = await this.connectVerified(entry, target, transport);
+  private async resolveConnectionAttempt(entry: ConnectionEntry, target: TunnelCandidate, transport: TunnelTransport, retryFullP2p: boolean) {
+    let connected;
+    try {
+      connected = await this.connectVerified(entry, target, transport, transport === "p2p");
+    } catch (error) {
+      if (transport !== "relay" || !retryFullP2p || error instanceof TunnelDenied || this.controller.signal.aborted) throw error;
+      // No request has been dispatched. Give a slow peer one full direct
+      // attempt when the backup fails, without re-entering fallback.
+      return this.connectVerified(entry, entry.peer, "p2p");
+    }
     if (transport !== "relay") return connected;
     // Signaling can run over Relay while discovery learns of a direct route.
     // Keep the verified fallback until the new LAN route has been checked.
@@ -239,9 +248,10 @@ export class PeerConnections extends EventEmitter {
     this.active++;
     Object.assign(entry.status, { state: "connecting", latencyMs: null, measuredAt: null, transport: null, error: undefined }); this.publish(entry.status);
     try {
+      let retryFullP2p = false;
       for (const { transport: candidateTransport, target } of this.connectionAttempts(entry)) {
         try {
-          const { session, transport, latency } = await this.resolveConnectionAttempt(entry, target, candidateTransport);
+          const { session, transport, latency } = await this.resolveConnectionAttempt(entry, target, candidateTransport, retryFullP2p);
           if (this.controller.signal.aborted || !entry.status.trusted || !entry.status.supported || session.closed) {
             await session.close();
             this.controller.signal.throwIfAborted();
@@ -259,7 +269,10 @@ export class PeerConnections extends EventEmitter {
             Object.assign(entry.status, { state: "idle", transport: null, latencyMs: null, measuredAt: null }); this.publish(entry.status);
           });
           return session;
-        } catch (error) { if (error instanceof TunnelDenied || this.controller.signal.aborted) throw error; }
+        } catch (error) {
+          if (error instanceof TunnelDenied || this.controller.signal.aborted) throw error;
+          if (candidateTransport === "p2p" && error instanceof FirstRtcOpenTimeout) retryFullP2p = true;
+        }
       }
       throw new Error("peer_connection_failed");
     } catch (error) {
